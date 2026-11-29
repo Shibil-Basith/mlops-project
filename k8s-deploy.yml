@@ -1,35 +1,35 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: diabetes-api
+  name: dpi-deployment
   labels:
-    app: diabetes-api
+    app: dpm
 spec:
-  replicas: 2
+  replicas: 3
   selector:
     matchLabels:
-      app: diabetes-api
+      app: dpm
   template:
     metadata:
       labels:
-        app: diabetes-api
+        app: dpm
     spec:
       containers:
-      - name: diabetes-api
-        image: your-dockerhub-username/diabetes-api:latest
+      - name: dpm
+        image: shibilbasith2001/dpm:v1
         ports:
         - containerPort: 8000
-        imagePullPolicy: Always
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: diabetes-api-service
+  name: dpm-service
 spec:
+  type: NodePort
   selector:
-    app: diabetes-api
+    app: dpm
   ports:
     - protocol: TCP
       port: 80
       targetPort: 8000
-  type: LoadBalancer
+      nodePort: 30000
