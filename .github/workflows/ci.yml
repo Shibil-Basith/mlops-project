@@ -1,0 +1,158 @@
+# CI/CD pipeline for the Diabetes Prediction MLOps project
+#
+#   build job:      install deps -> train model -> build image -> test it -> push to Docker Hub
+#   update-k8s job: point k8s-deploy.yml at the new image and commit it back to the repo
+#
+# Save this file in the repo at: .github/workflows/ci-cd.yml
+#
+# One-time setup (repo -> Settings -> Secrets and variables -> Actions):
+#   Variables tab -> DOCKERHUB_USERNAME = your Docker Hub username
+#   Secrets tab   -> DOCKERHUB_TOKEN    = a Docker Hub access token with Read & Write scope
+
+name: CI/CD - Train, Build, Push, Update K8s
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # adds a "Run workflow" button in the Actions tab
+
+# Only one run per branch at a time, so two runs never race to edit k8s-deploy.yml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Image name on Docker Hub, e.g. yourname/dpm. ("local" is only used for
+  # pull requests, where nothing is pushed.)
+  IMAGE: ${{ vars.DOCKERHUB_USERNAME || 'local' }}/dpm
+  # Tag every image with the commit that produced it, so each deployment
+  # can be traced back to its exact code.
+  TAG: ${{ github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Get the code onto the runner
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # 2. Install Python. Use the SAME version as the Dockerfile (python:3.10),
+      #    so the model pickled here can be loaded inside the container.
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      # 3. pip install -r requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 4. Train the model -> produces diabetes_model.pkl
+      - name: Train model
+        run: python train.py
+
+      - name: Verify model file was created
+        run: ls -lh diabetes_model.pkl
+
+      - name: Upload trained model
+        uses: actions/upload-artifact@v7
+        with:
+          name: diabetes-model
+          path: diabetes_model.pkl
+
+      # 5. Build the Docker image (locally first, so it can be tested before pushing)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          # IMPORTANT: "context: ." builds from the runner's folder, which now
+          # contains diabetes_model.pkl. Without it, the action builds from the
+          # Git commit, where the model file does not exist.
+          context: .
+          load: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}
+            ${{ env.IMAGE }}:latest
+
+      # 6. Make sure the image actually starts and serves requests
+      - name: Smoke test the container
+        run: |
+          docker run -d --name dpm -p 8000:8000 "$IMAGE:$TAG"
+          for _ in $(seq 1 15); do
+            curl -fs http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          echo "API did not become healthy"; docker logs dpm; exit 1
+
+      # 7. Push to Docker Hub (skipped for pull requests)
+      - name: Check Docker Hub settings
+        if: github.event_name != 'pull_request'
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "::error::Set the DOCKERHUB_USERNAME variable and DOCKERHUB_TOKEN secret in the repo settings."
+            exit 1
+          fi
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push image to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: . # same build as above; reuses the cache, so it is fast
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}
+            ${{ env.IMAGE }}:latest
+
+  update-k8s:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed to push the updated manifest back to the repo
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # 8. Replace the image line in k8s-deploy.yml with the image just pushed
+      - name: Update image in k8s-deploy.yml
+        run: |
+          sed -i -E "s|^([[:space:]]*image:[[:space:]]*).*|\1${IMAGE}:${TAG}|" k8s-deploy.yml
+          grep -n "image:" k8s-deploy.yml
+
+      # 9. Commit the change. "[skip ci]" stops this commit from starting the
+      #    pipeline again.
+      - name: Commit and push updated manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add k8s-deploy.yml
+          if git diff --cached --quiet; then
+            echo "k8s-deploy.yml already up to date"
+            exit 0
+          fi
+          git commit -m "Deploy ${IMAGE}:${TAG::7} to k8s [skip ci]"
+          git pull --rebase
+          git push
