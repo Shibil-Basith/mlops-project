@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
       - name: dpm
-        image: shibilbasith2001/dpm:latest
+        image: shibilbasith2001/dpm:f52df3c213bc43c2482dc97a1f0f5410afc93e78
         ports:
         - containerPort: 8000
 ---
